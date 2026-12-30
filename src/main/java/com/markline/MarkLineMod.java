@@ -6,6 +6,7 @@ import static net.fabricmc.fabric.api.client.command.v2.ClientCommands.literal;
 import java.util.Locale;
 
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.arguments.DoubleArgumentType;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 
@@ -30,7 +31,8 @@ public final class MarkLineMod implements ClientModInitializer {
 	private static final BlockPos[] POINTS = new BlockPos[2];
 	private static final ClientLevel[] LEVELS = new ClientLevel[2];
 	private static MarkPlan.Dir direction;
-	private static int blocksPerSecond = 8;
+	private static int blocksPerSecond = 20;
+	private static double flySpeed = 0.977;
 	private static BuildJob job;
 
 	@Override
@@ -52,6 +54,8 @@ public final class MarkLineMod implements ClientModInitializer {
 				.executes(c -> start(c.getSource().getPlayer(), c.getSource().getLevel(), IntegerArgumentType.getInteger(c, "y")))));
 		mark.then(literal("speed").then(argument("blocks", IntegerArgumentType.integer(1, 20))
 				.executes(c -> setSpeed(IntegerArgumentType.getInteger(c, "blocks")))));
+		mark.then(literal("fly").then(argument("speed", DoubleArgumentType.doubleArg(0.1, 2))
+				.executes(c -> setFlySpeed(DoubleArgumentType.getDouble(c, "speed")))));
 		mark.then(literal("stop").executes(c -> stop()));
 		dispatcher.register(mark);
 	}
@@ -155,6 +159,12 @@ public final class MarkLineMod implements ClientModInitializer {
 		return 1;
 	}
 
+	private static int setFlySpeed(double speed) {
+		flySpeed = speed;
+		Chat.send("ความเร็วบิน " + speed + " (" + Math.round(speed * 20) + " บล็อก/วินาที)", Chat.GREEN);
+		return 1;
+	}
+
 	private static int stop() {
 		if (job == null) return fail("ไม่มีงานที่กำลังทำอยู่");
 
@@ -178,7 +188,7 @@ public final class MarkLineMod implements ClientModInitializer {
 		if (!client.player.isAlive() || client.player.isSpectator() || client.level != job.level) {
 			job = null;
 			Chat.send("หยุดงาน เพราะตาย เปลี่ยนมิติ หรือเปลี่ยนโหมด", Chat.RED);
-		} else if (job.tick(client, client.player, blocksPerSecond)) {
+		} else if (job.tick(client, client.player, blocksPerSecond, flySpeed)) {
 			job = null;
 		}
 	}

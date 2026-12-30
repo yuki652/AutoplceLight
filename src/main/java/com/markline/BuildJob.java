@@ -12,6 +12,7 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
@@ -21,7 +22,7 @@ import net.minecraft.world.phys.Vec3;
 
 /** A running build. Moves and places like a normal player, so the server applies its usual rules. */
 final class BuildJob {
-	private static final double FLY_SPEED = 0.5;
+	private static final int MIN_ELYTRA_DURABILITY = 10;
 	private static final double SEE_DISTANCE = 24;
 	private static final int CONFIRM_TICKS = 30;
 	private static final int STUCK_TICKS = 100;
@@ -38,6 +39,7 @@ final class BuildJob {
 	private final BlockItem item;
 	private final ArrayDeque<Pending> pending = new ArrayDeque<>();
 
+	private double flySpeed;
 	private long ticks;
 	private long index;
 	private long placed;
@@ -59,12 +61,18 @@ final class BuildJob {
 	}
 
 	/** @return true when the job is over */
-	boolean tick(Minecraft client, LocalPlayer player, int blocksPerSecond) {
+	boolean tick(Minecraft client, LocalPlayer player, int blocksPerSecond, double flySpeed) {
 		ticks++;
+		this.flySpeed = flySpeed;
 		budget = Math.min(budget + blocksPerSecond / 20.0, 1);
 
-		if (!player.getAbilities().mayfly) {
+		if (!canSteer(player)) {
 			return walkTick(client, player);
+		}
+
+		if (!player.getAbilities().mayfly && elytraNearlyBroken(player)) {
+			Chat.send("หยุดแล้ว: Elytra ใกล้พัง ซ่อมก่อนแล้วสั่ง /mark y " + y + " ใหม่ จะทำต่อจากเดิม", Chat.RED);
+			return true;
 		}
 
 		if (!confirmPlaced(player)) {
@@ -124,7 +132,7 @@ final class BuildJob {
 	private boolean walkTick(Minecraft client, LocalPlayer player) {
 		if (!toldToWalk) {
 			toldToWalk = true;
-			Chat.send("โหมดนี้บินไม่ได้ เดินไปใกล้เส้นไหนก็ได้ ม็อดจะวางช่องที่เอื้อมถึงให้เอง", Chat.YELLOW);
+			Chat.send("ใส่ Elytra แล้วโดดกางปีก ม็อดจะบินวางให้ หรือเดินไปใกล้เส้นไหนก็ได้ จะวางช่องที่เอื้อมถึงให้", Chat.YELLOW);
 		}
 
 		for (Iterator<Map.Entry<BlockPos, Long>> it = tried.entrySet().iterator(); it.hasNext();) {
@@ -311,18 +319,24 @@ final class BuildJob {
 		return !stack.isEmpty() && stack.getItem() == item;
 	}
 
+	/** Creative-style flight granted by the server, or an open elytra. */
+	private static boolean canSteer(LocalPlayer player) {
+		return player.getAbilities().mayfly || player.isFallFlying();
+	}
+
+	private static boolean elytraNearlyBroken(LocalPlayer player) {
+		ItemStack chest = player.getItemBySlot(EquipmentSlot.CHEST);
+		return chest.isDamageableItem() && chest.getMaxDamage() - chest.getDamageValue() <= MIN_ELYTRA_DURABILITY;
+	}
+
 	private void hover(LocalPlayer player) {
-		if (player.getAbilities().flying) {
+		if (canSteer(player)) {
 			player.setDeltaMovement(new Vec3(0, 0, 0));
 		}
 	}
 
 	private void moveTowards(LocalPlayer player, BlockPos pos) {
-		if (!player.getAbilities().mayfly) {
-			return;
-		}
-
-		if (!player.getAbilities().flying) {
+		if (player.getAbilities().mayfly && !player.getAbilities().flying) {
 			player.getAbilities().flying = true;
 			player.onUpdateAbilities();
 		}
@@ -330,11 +344,16 @@ final class BuildJob {
 		Vec3 goal = new Vec3(pos.getX() + 0.5, pos.getY() + 2, pos.getZ() + 0.5);
 		Vec3 delta = goal.subtract(player.position());
 		double length = delta.length();
-		Vec3 step = length > FLY_SPEED ? delta.scale(FLY_SPEED / length) : delta;
+		double flat = Math.sqrt(delta.x * delta.x + delta.z * delta.z);
 
-		// Rise over terrain that is in the way.
-		if (player.horizontalCollision) {
-			step = new Vec3(step.x, 0.4, step.z);
+		// Stay at the current height until nearly above the target, then come down.
+		Vec3 wanted = flat > 1.5 && delta.y < 0 ? new Vec3(delta.x, 0, delta.z) : delta;
+		double distance = wanted.length();
+		Vec3 step = distance > flySpeed ? wanted.scale(flySpeed / distance) : wanted;
+
+		// Rise before reaching terrain: hitting a wall with an elytra hurts.
+		if (player.horizontalCollision || wallAhead(player, delta, flat)) {
+			step = new Vec3(0, 0.4, 0);
 		}
 
 		player.setDeltaMovement(step);
@@ -352,5 +371,29 @@ final class BuildJob {
 			bestDistance = Double.MAX_VALUE;
 			stuckTicks = 0;
 		}
+	}
+
+	private boolean wallAhead(LocalPlayer player, Vec3 delta, double flat) {
+		if (flat < 0.3) {
+			return false;
+		}
+
+		Vec3 feet = player.position();
+		double reach = Math.min(flat, flySpeed * 3 + 1);
+
+		for (double d = 0.5; d <= reach; d += 0.5) {
+			int x = (int) Math.floor(feet.x + delta.x / flat * d);
+			int z = (int) Math.floor(feet.z + delta.z / flat * d);
+
+			for (int up = 0; up <= 1; up++) {
+				BlockPos pos = new BlockPos(x, (int) Math.floor(feet.y) + up, z);
+
+				if (!level.getBlockState(pos).getCollisionShape(level, pos).isEmpty()) {
+					return true;
+				}
+			}
+		}
+
+		return false;
 	}
 }

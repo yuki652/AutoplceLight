@@ -1,9 +1,11 @@
 package com.markline;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 
 import net.minecraft.client.Minecraft;
@@ -25,8 +27,8 @@ final class BuildJob {
 	private static final int MIN_ELYTRA_DURABILITY = 10;
 	private static final double SEE_DISTANCE = 24;
 	private static final int CONFIRM_TICKS = 30;
-	private static final int STUCK_TICKS = 100;
-	private static final int MAX_REJECTS = 5;
+	private static final int STUCK_TICKS = 40;
+	private static final int MAX_REFUSED_IN_A_ROW = 20;
 	private static final int MAX_WALK_REJECTS = 15;
 	private static final int WALK_REACH = 6;
 	private static final int WALK_SCAN = 24;
@@ -43,12 +45,14 @@ final class BuildJob {
 	private long ticks;
 	private long index;
 	private long placed;
-	private long skipped;
 	private int rejects;
 	private double budget;
 	private boolean outOfItems;
 	private boolean toldToWalk;
 	private final BitSet done = new BitSet();
+	private final List<Long> missed = new ArrayList<>();
+	/** The missed cells while going over them a second time, otherwise null. */
+	private List<Long> secondPass;
 	private final Map<BlockPos, Long> tried = new HashMap<>();
 	private double bestDistance = Double.MAX_VALUE;
 	private int stuckTicks;
@@ -82,10 +86,17 @@ final class BuildJob {
 
 		skipFilled(player);
 
-		if (index >= plan.blockCount()) {
+		if (index >= total()) {
 			hover(player);
 
 			if (!pending.isEmpty()) {
+				return false;
+			}
+
+			if (secondPass == null && !missed.isEmpty()) {
+				secondPass = new ArrayList<>(missed);
+				missed.clear();
+				index = 0;
 				return false;
 			}
 
@@ -93,16 +104,17 @@ final class BuildJob {
 			return true;
 		}
 
-		BlockPos pos = cell(index);
+		BlockPos pos = cell(currentCell());
+		moveTowards(player, pos);
 
-		if (!inReach(player, pos)) {
-			moveTowards(player, pos);
+		// Not close enough yet, or standing in the way of the block.
+		if (!inReach(player, pos) || insidePlayer(player, pos)) {
+			skipWhenStuck(player, pos);
 			return false;
 		}
 
 		bestDistance = Double.MAX_VALUE;
 		stuckTicks = 0;
-		moveTowards(player, pos);
 
 		if (budget < 1 || !selectItem(player)) {
 			return false;
@@ -112,20 +124,20 @@ final class BuildJob {
 		client.gameMode.useItemOn(player, InteractionHand.MAIN_HAND, hit(pos));
 
 		// The client predicts the result; confirmPlaced checks later that the server agreed.
-		pending.add(new Pending(index, pos, ticks));
+		pending.add(new Pending(currentCell(), pos, ticks));
 		placed++;
 		index++;
 		return false;
 	}
 
 	private void finish() {
-		if (placed == 0 && skipped == 0) {
+		if (placed == 0 && missed.isEmpty()) {
 			Chat.send("ไม่ได้วางเลย เพราะที่ y=" + y + " มีบล็อกอยู่แล้วทุกช่อง ลอง /mark y " + (y + 1), Chat.RED);
 			return;
 		}
 
 		Chat.send("เสร็จแล้ว! วางบล็อก " + placed + " ก้อน"
-				+ (skipped > 0 ? ", ข้ามเพราะเข้าไม่ถึง " + skipped + " ช่อง" : ""), Chat.GREEN);
+				+ (!missed.isEmpty() ? ", ข้ามเพราะวางไม่ได้ " + missed.size() + " ช่อง" : ""), Chat.GREEN);
 	}
 
 	/** Without flight the player walks, and any cell of any line that comes into reach is placed, nearest first. */
@@ -232,10 +244,10 @@ final class BuildJob {
 	private static boolean insidePlayer(LocalPlayer player, BlockPos pos) {
 		Vec3 feet = player.position();
 		return Math.abs(feet.x - pos.getX() - 0.5) < 0.81 && Math.abs(feet.z - pos.getZ() - 0.5) < 0.81
-				&& feet.y < pos.getY() + 1 && feet.y + 1.8 > pos.getY();
+				&& feet.y < pos.getY() + 1 && feet.y + height(player) > pos.getY();
 	}
 
-	/** Goes back to the first block the server did not accept. Returns false after repeated refusals. */
+	/** Notes blocks the server did not accept and carries on. Returns false when nothing is accepted. */
 	private boolean confirmPlaced(LocalPlayer player) {
 		while (!pending.isEmpty() && ticks - pending.peek().tick() >= CONFIRM_TICKS) {
 			Pending oldest = pending.poll();
@@ -245,10 +257,12 @@ final class BuildJob {
 				continue;
 			}
 
-			placed -= pending.size() + 1;
-			index = oldest.index();
-			pending.clear();
-			return ++rejects < MAX_REJECTS;
+			placed--;
+			missed.add(oldest.index());
+
+			if (++rejects >= MAX_REFUSED_IN_A_ROW) {
+				return false;
+			}
 		}
 
 		return true;
@@ -256,8 +270,8 @@ final class BuildJob {
 
 	/** Never overwrites existing blocks. Only looks nearby, where chunks are certainly loaded. */
 	private void skipFilled(LocalPlayer player) {
-		while (index < plan.blockCount()) {
-			BlockPos pos = cell(index);
+		while (index < total()) {
+			BlockPos pos = cell(currentCell());
 
 			if (distance(player, pos) > SEE_DISTANCE || level.getBlockState(pos).canBeReplaced()) {
 				return;
@@ -265,6 +279,14 @@ final class BuildJob {
 
 			index++;
 		}
+	}
+
+	private long total() {
+		return secondPass == null ? plan.blockCount() : secondPass.size();
+	}
+
+	private long currentCell() {
+		return secondPass == null ? index : secondPass.get((int) index);
 	}
 
 	private BlockPos cell(long i) {
@@ -341,32 +363,54 @@ final class BuildJob {
 			player.onUpdateAbilities();
 		}
 
-		Vec3 goal = new Vec3(pos.getX() + 0.5, pos.getY() + 2, pos.getZ() + 0.5);
+		boolean below = flyBelow(player, pos);
+		Vec3 goal = new Vec3(pos.getX() + 0.5, below ? pos.getY() - height(player) - 0.5 : pos.getY() + 2, pos.getZ() + 0.5);
 		Vec3 delta = goal.subtract(player.position());
-		double length = delta.length();
 		double flat = Math.sqrt(delta.x * delta.x + delta.z * delta.z);
 
-		// Stay at the current height until nearly above the target, then come down.
-		Vec3 wanted = flat > 1.5 && delta.y < 0 ? new Vec3(delta.x, 0, delta.z) : delta;
+		// Keep clear of the line until nearly at the target, then close in on it.
+		boolean closingIn = below ? delta.y > 0 : delta.y < 0;
+		Vec3 wanted = flat > 1.5 && closingIn ? new Vec3(delta.x, 0, delta.z) : delta;
 		double distance = wanted.length();
 		Vec3 step = distance > flySpeed ? wanted.scale(flySpeed / distance) : wanted;
 
-		// Rise before reaching terrain: hitting a wall with an elytra hurts.
+		// Go around terrain before reaching it: hitting a wall with an elytra hurts.
 		if (player.horizontalCollision || wallAhead(player, delta, flat)) {
-			step = new Vec3(0, 0.4, 0);
+			if (Math.abs(delta.y) > 0.3) {
+				step = new Vec3(0, Math.max(-0.4, Math.min(0.4, delta.y)), 0);
+			} else {
+				step = new Vec3(0, below ? -0.4 : 0.4, 0);
+			}
 		}
 
 		player.setDeltaMovement(step);
+	}
 
-		if (inReach(player, pos)) {
-			return;
-		}
+	/** Under a ceiling there is no room above the line, so fly underneath it. */
+	private boolean flyBelow(LocalPlayer player, BlockPos pos) {
+		int tall = player.isFallFlying() ? 1 : 2;
+		boolean roomAbove = isOpen(pos, 1) && isOpen(pos, 2) && isOpen(pos, 1 + tall);
+		boolean roomBelow = isOpen(pos, -1) && isOpen(pos, -2) && isOpen(pos, -1 - tall);
+		return roomBelow && (!roomAbove || player.position().y < pos.getY() - 0.5);
+	}
+
+	private boolean isOpen(BlockPos pos, int up) {
+		BlockPos other = new BlockPos(pos.getX(), pos.getY() + up, pos.getZ());
+		return level.getBlockState(other).getCollisionShape(level, other).isEmpty();
+	}
+
+	private static double height(LocalPlayer player) {
+		return player.isFallFlying() ? 0.6 : 1.8;
+	}
+
+	private void skipWhenStuck(LocalPlayer player, BlockPos pos) {
+		double length = distance(player, pos);
 
 		if (length < bestDistance - 0.1) {
 			bestDistance = length;
 			stuckTicks = 0;
 		} else if (++stuckTicks > STUCK_TICKS) {
-			skipped++;
+			missed.add(currentCell());
 			index++;
 			bestDistance = Double.MAX_VALUE;
 			stuckTicks = 0;
@@ -385,8 +429,8 @@ final class BuildJob {
 			int x = (int) Math.floor(feet.x + delta.x / flat * d);
 			int z = (int) Math.floor(feet.z + delta.z / flat * d);
 
-			for (int up = 0; up <= 1; up++) {
-				BlockPos pos = new BlockPos(x, (int) Math.floor(feet.y) + up, z);
+			for (int blockY = (int) Math.floor(feet.y); blockY < feet.y + height(player); blockY++) {
+				BlockPos pos = new BlockPos(x, blockY, z);
 
 				if (!level.getBlockState(pos).getCollisionShape(level, pos).isEmpty()) {
 					return true;

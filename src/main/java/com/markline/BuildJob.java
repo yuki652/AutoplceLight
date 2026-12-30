@@ -13,17 +13,25 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
 /** A running build. Moves and places like a normal player, so the server applies its usual rules. */
 final class BuildJob {
+	private static final double WALK_SPEED = 0.28;
+	private static final double LANDING_SPEED = 0.3;
+	private static final int BACK_OFF = 2;
+	private static final float TURN_SPEED = 30;
+	private static final int GIVE_UP_BACKWARDS_TICKS = 15;
+	private static final int WALK_AGAIN_TICKS = 200;
 	private static final int MIN_ELYTRA_DURABILITY = 10;
 	private static final double SEE_DISTANCE = 24;
 	private static final int CONFIRM_TICKS = 30;
@@ -42,6 +50,11 @@ final class BuildJob {
 	private final ArrayDeque<Pending> pending = new ArrayDeque<>();
 
 	private double flySpeed;
+	private long flyUntil;
+	private boolean walking;
+	/** Unit step in the direction the current line is being laid. */
+	private int forwardX;
+	private int forwardZ;
 	private long ticks;
 	private long index;
 	private long placed;
@@ -70,15 +83,6 @@ final class BuildJob {
 		this.flySpeed = flySpeed;
 		budget = Math.min(budget + blocksPerSecond / 20.0, 1);
 
-		if (!canSteer(player)) {
-			return walkTick(client, player);
-		}
-
-		if (!player.getAbilities().mayfly && elytraNearlyBroken(player)) {
-			Chat.send("หยุดแล้ว: Elytra ใกล้พัง ซ่อมก่อนแล้วสั่ง /mark y " + y + " ใหม่ จะทำต่อจากเดิม", Chat.RED);
-			return true;
-		}
-
 		if (!confirmPlaced(player)) {
 			Chat.send("หยุดแล้ว: เซิร์ฟเวอร์ไม่ยอมให้วางตรงนี้ (อาจเป็นเขตที่ล็อกไว้ หรือวางกลางอากาศไม่ได้)", Chat.RED);
 			return true;
@@ -105,10 +109,34 @@ final class BuildJob {
 		}
 
 		BlockPos pos = cell(currentCell());
-		moveTowards(player, pos);
+		findForward(currentCell());
+		face(player, pos);
+
+		// Lay blocks backwards: the block goes in front of the player, who retreats along the line.
+		boolean canPlace = inReach(player, pos) && !insidePlayer(player, pos)
+				&& (isBehind(player, pos) || stuckTicks > GIVE_UP_BACKWARDS_TICKS);
+		BlockPos spot = ticks < flyUntil ? null : standingSpot(player, pos);
+		walking = spot != null;
+
+		if (walking) {
+			walkTo(player, spot);
+		} else if (canFly(player)) {
+			if (!player.getAbilities().mayfly && elytraNearlyBroken(player)) {
+				Chat.send("หยุดแล้ว: Elytra ใกล้พัง ซ่อมก่อนแล้วสั่ง /mark y " + y + " ใหม่ จะทำต่อจากเดิม", Chat.RED);
+				return true;
+			}
+
+			if (canSteer(player)) {
+				moveTowards(player, pos);
+			} else {
+				takeOff(player);
+			}
+		} else if (!canPlace) {
+			return walkTick(client, player);
+		}
 
 		// Not close enough yet, or standing in the way of the block.
-		if (!inReach(player, pos) || insidePlayer(player, pos)) {
+		if (!canPlace) {
 			skipWhenStuck(player, pos);
 			return false;
 		}
@@ -144,7 +172,7 @@ final class BuildJob {
 	private boolean walkTick(Minecraft client, LocalPlayer player) {
 		if (!toldToWalk) {
 			toldToWalk = true;
-			Chat.send("ใส่ Elytra แล้วโดดกางปีก ม็อดจะบินวางให้ หรือเดินไปใกล้เส้นไหนก็ได้ จะวางช่องที่เอื้อมถึงให้", Chat.YELLOW);
+			Chat.send("ช่องต่อไปเดินไม่ถึง ใส่ Elytra แล้วม็อดจะบินไปเอง หรือเดินไปเองก็ได้ จะวางช่องที่เอื้อมถึงให้", Chat.YELLOW);
 		}
 
 		for (Iterator<Map.Entry<BlockPos, Long>> it = tried.entrySet().iterator(); it.hasNext();) {
@@ -346,6 +374,193 @@ final class BuildJob {
 		return player.getAbilities().mayfly || player.isFallFlying();
 	}
 
+	private void findForward(long cellIndex) {
+		forwardX = 0;
+		forwardZ = 0;
+
+		if (plan.lineLength > 1) {
+			long lineStart = cellIndex / plan.lineLength * plan.lineLength;
+			MarkPlan.Cell first = plan.blockCell(lineStart);
+			MarkPlan.Cell second = plan.blockCell(lineStart + 1);
+			forwardX = second.x() - first.x();
+			forwardZ = second.z() - first.z();
+		}
+	}
+
+	/** True when the player has already moved past the cell, so the block is in front of their face. */
+	private boolean isBehind(LocalPlayer player, BlockPos pos) {
+		Vec3 feet = player.position();
+		double past = (feet.x - pos.getX() - 0.5) * forwardX + (feet.z - pos.getZ() - 0.5) * forwardZ;
+		return past > 0.4 || forwardX == 0 && forwardZ == 0;
+	}
+
+	/** Turns smoothly to look back along the line and at the height of the block. */
+	private void face(LocalPlayer player, BlockPos pos) {
+		if (forwardX == 0 && forwardZ == 0) {
+			return;
+		}
+
+		float yaw = (float) Math.toDegrees(Math.atan2(forwardX, -forwardZ));
+		float turn = ((yaw - player.getYRot()) % 360 + 540) % 360 - 180;
+		player.setYRot(player.getYRot() + Math.max(-TURN_SPEED, Math.min(TURN_SPEED, turn)));
+
+		Vec3 eye = player.getEyePosition();
+		double flat = Math.max(1, Math.abs((eye.x - pos.getX() - 0.5) * forwardX + (eye.z - pos.getZ() - 0.5) * forwardZ));
+		float pitch = (float) Math.toDegrees(Math.atan2(eye.y - pos.getY() - 0.5, flat));
+		float tilt = Math.max(-60, Math.min(60, pitch)) - player.getXRot();
+		player.setXRot(player.getXRot() + Math.max(-TURN_SPEED, Math.min(TURN_SPEED, tilt)));
+	}
+
+	private static boolean canFly(LocalPlayer player) {
+		return canSteer(player) || player.getItemBySlot(EquipmentSlot.CHEST).getItem() == Items.ELYTRA;
+	}
+
+	/** Jumps, then opens the elytra in the air, like pressing jump twice. */
+	private static void takeOff(LocalPlayer player) {
+		if (player.onGround()) {
+			player.jumpFromGround();
+		} else if (player.tryToStartFallFlying()) {
+			player.connection.send(new ServerboundPlayerCommandPacket(player, ServerboundPlayerCommandPacket.Action.START_FALL_FLYING));
+		}
+	}
+
+	/** The nearest place on solid ground, beside the lines or on the part still to be laid, from which the block can be reached. */
+	private BlockPos standingSpot(LocalPlayer player, BlockPos target) {
+		if (distance(player, target) > SEE_DISTANCE) {
+			// Too far to look at the ground there. Fly if possible, otherwise start walking when the height fits.
+			int feetY = (int) Math.floor(player.position().y + 0.01);
+			boolean heightFits = feetY >= target.getY() - 5 && feetY <= target.getY() + 1;
+			return !canFly(player) && heightFits ? new BlockPos(target.getX() + 1, feetY, target.getZ()) : null;
+		}
+
+		Vec3 aim = new Vec3(target.getX() + 0.5, target.getY(), target.getZ() + 0.5);
+		double reach = player.blockInteractionRange() - 0.6;
+		Vec3 ideal = new Vec3(target.getX() + 0.5 + forwardX * BACK_OFF, player.position().y, target.getZ() + 0.5 + forwardZ * BACK_OFF);
+		BlockPos best = null;
+		double bestSoFar = Double.MAX_VALUE;
+
+		for (int x = target.getX() - 3; x <= target.getX() + 3; x++) {
+			for (int z = target.getZ() - 3; z <= target.getZ() + 3; z++) {
+				if (plan.indexOf(x, z) >= 0 && !isAheadOnLine(x, z, target)) continue;
+
+				for (int feetY = target.getY() - 5; feetY <= target.getY() + 1; feetY++) {
+					Vec3 feet = new Vec3(x + 0.5, feetY, z + 0.5);
+
+					if (new Vec3(x + 0.5, feetY + 1.62, z + 0.5).distanceTo(aim) > reach) continue;
+
+					double away = ideal.distanceTo(feet);
+					BlockPos pos = new BlockPos(x, feetY, z);
+
+					if (away < bestSoFar && canStand(pos) && openUpTo(pos, target.getY()) && noWallBetween(pos, target)) {
+						best = pos;
+						bestSoFar = away;
+					}
+				}
+			}
+		}
+
+		return best;
+	}
+
+	private boolean isAheadOnLine(int x, int z, BlockPos target) {
+		int aheadX = x - target.getX();
+		int aheadZ = z - target.getZ();
+		int ahead = aheadX * forwardX + aheadZ * forwardZ;
+		return ahead >= BACK_OFF && aheadX == ahead * forwardX && aheadZ == ahead * forwardZ;
+	}
+
+	private boolean canStand(BlockPos feet) {
+		return !isOpen(feet, -1) && isSafe(feet, 0) && isSafe(feet, 1);
+	}
+
+	/** No floor or roof between the player's head and the height of the line. */
+	private boolean openUpTo(BlockPos feet, int lineY) {
+		for (int blockY = feet.getY() + 2; blockY <= lineY; blockY++) {
+			if (!isOpen(feet, blockY - feet.getY())) return false;
+		}
+
+		return true;
+	}
+
+	private boolean noWallBetween(BlockPos feet, BlockPos target) {
+		double dx = target.getX() - feet.getX();
+		double dz = target.getZ() - feet.getZ();
+		int steps = (int) Math.max(Math.abs(dx), Math.abs(dz));
+
+		for (int i = 1; i < steps; i++) {
+			BlockPos between = new BlockPos(feet.getX() + (int) Math.round(dx * i / steps), feet.getY(), feet.getZ() + (int) Math.round(dz * i / steps));
+
+			if (!isOpen(between, 1)) return false;
+		}
+
+		return true;
+	}
+
+	private boolean isSafe(BlockPos pos, int up) {
+		BlockPos other = new BlockPos(pos.getX(), pos.getY() + up, pos.getZ());
+		return isOpen(pos, up) && level.getBlockState(other).getFluidState().isEmpty();
+	}
+
+	private void walkTo(LocalPlayer player, BlockPos spot) {
+		Vec3 delta = new Vec3(spot.getX() + 0.5, spot.getY(), spot.getZ() + 0.5).subtract(player.position());
+		double flat = Math.sqrt(delta.x * delta.x + delta.z * delta.z);
+
+		if (player.isFallFlying() || player.getAbilities().flying) {
+			// Come down gently next to the line; touching the ground closes the elytra.
+			if (player.getAbilities().flying && flat < 0.5 && delta.y > -0.6) {
+				player.getAbilities().flying = false;
+				player.onUpdateAbilities();
+				return;
+			}
+
+			double length = delta.length();
+			Vec3 step = length > LANDING_SPEED ? delta.scale(LANDING_SPEED / length) : delta;
+
+			if (flat > 0.5 && (player.horizontalCollision || wallAhead(player, delta, flat))) {
+				step = new Vec3(0, LANDING_SPEED, 0);
+			} else if (flat <= 0.5) {
+				step = new Vec3(delta.x * 0.5, -LANDING_SPEED, delta.z * 0.5);
+			}
+
+			player.setDeltaMovement(step);
+			return;
+		}
+
+		if (flat < 0.1) {
+			return;
+		}
+
+		if (player.onGround() && !groundAhead(player, delta, flat)) {
+			// A hole, water or lava in the way.
+			if (canFly(player)) {
+				flyUntil = ticks + WALK_AGAIN_TICKS;
+			}
+
+			return;
+		}
+
+		double speed = Math.min(WALK_SPEED, flat);
+		player.setDeltaMovement(new Vec3(delta.x / flat * speed, player.getDeltaMovement().y, delta.z / flat * speed));
+
+		if (player.horizontalCollision && player.onGround()) {
+			player.jumpFromGround();
+		}
+	}
+
+	private boolean groundAhead(LocalPlayer player, Vec3 delta, double flat) {
+		Vec3 feet = player.position();
+		double ahead = Math.min(1, flat);
+		BlockPos next = new BlockPos((int) Math.floor(feet.x + delta.x / flat * ahead), (int) Math.floor(feet.y + 0.01),
+				(int) Math.floor(feet.z + delta.z / flat * ahead));
+
+		for (int down = 0; down <= 3; down++) {
+			if (!isOpen(next, -down)) return true;
+			if (!isSafe(next, -down)) return false;
+		}
+
+		return false;
+	}
+
 	private static boolean elytraNearlyBroken(LocalPlayer player) {
 		ItemStack chest = player.getItemBySlot(EquipmentSlot.CHEST);
 		return chest.isDamageableItem() && chest.getMaxDamage() - chest.getDamageValue() <= MIN_ELYTRA_DURABILITY;
@@ -363,6 +578,20 @@ final class BuildJob {
 			player.onUpdateAbilities();
 		}
 
+		// Hover past the block, over the part of the line that is still empty.
+		BlockPos block = pos;
+
+		for (int past = 1; past <= BACK_OFF; past++) {
+			BlockPos hoverAt = new BlockPos(block.getX() + forwardX * past, block.getY(), block.getZ() + forwardZ * past);
+
+			// Do not back into or behind a wall.
+			if (!roomBeside(player, hoverAt, true) && !roomBeside(player, hoverAt, false)) {
+				break;
+			}
+
+			pos = hoverAt;
+		}
+
 		boolean below = flyBelow(player, pos);
 		Vec3 goal = new Vec3(pos.getX() + 0.5, below ? pos.getY() - height(player) - 0.5 : pos.getY() + 2, pos.getZ() + 0.5);
 		Vec3 delta = goal.subtract(player.position());
@@ -370,17 +599,14 @@ final class BuildJob {
 
 		// Keep clear of the line until nearly at the target, then close in on it.
 		boolean closingIn = below ? delta.y > 0 : delta.y < 0;
-		Vec3 wanted = flat > 1.5 && closingIn ? new Vec3(delta.x, 0, delta.z) : delta;
+		Vec3 wanted = flat > 0.5 && closingIn ? new Vec3(delta.x, 0, delta.z) : delta;
 		double distance = wanted.length();
 		Vec3 step = distance > flySpeed ? wanted.scale(flySpeed / distance) : wanted;
 
 		// Go around terrain before reaching it: hitting a wall with an elytra hurts.
 		if (player.horizontalCollision || wallAhead(player, delta, flat)) {
-			if (Math.abs(delta.y) > 0.3) {
-				step = new Vec3(0, Math.max(-0.4, Math.min(0.4, delta.y)), 0);
-			} else {
-				step = new Vec3(0, below ? -0.4 : 0.4, 0);
-			}
+			// Over the top, or underneath when flying below the line.
+			step = new Vec3(0, below && delta.y < 0.3 ? -0.4 : 0.4, 0);
 		}
 
 		player.setDeltaMovement(step);
@@ -388,10 +614,15 @@ final class BuildJob {
 
 	/** Under a ceiling there is no room above the line, so fly underneath it. */
 	private boolean flyBelow(LocalPlayer player, BlockPos pos) {
-		int tall = player.isFallFlying() ? 1 : 2;
-		boolean roomAbove = isOpen(pos, 1) && isOpen(pos, 2) && isOpen(pos, 1 + tall);
-		boolean roomBelow = isOpen(pos, -1) && isOpen(pos, -2) && isOpen(pos, -1 - tall);
+		boolean roomAbove = roomBeside(player, pos, true);
+		boolean roomBelow = roomBeside(player, pos, false);
 		return roomBelow && (!roomAbove || player.position().y < pos.getY() - 0.5);
+	}
+
+	private boolean roomBeside(LocalPlayer player, BlockPos pos, boolean above) {
+		int side = above ? 1 : -1;
+		int tall = player.isFallFlying() ? 1 : 2;
+		return isOpen(pos, side) && isOpen(pos, side * 2) && isOpen(pos, side * (1 + tall));
 	}
 
 	private boolean isOpen(BlockPos pos, int up) {
@@ -409,7 +640,12 @@ final class BuildJob {
 		if (length < bestDistance - 0.1) {
 			bestDistance = length;
 			stuckTicks = 0;
-		} else if (++stuckTicks > STUCK_TICKS) {
+		} else if (++stuckTicks > STUCK_TICKS && walking && canFly(player)) {
+			// Something blocks the way on foot, so fly for a while.
+			flyUntil = ticks + WALK_AGAIN_TICKS;
+			bestDistance = Double.MAX_VALUE;
+			stuckTicks = 0;
+		} else if (stuckTicks > STUCK_TICKS) {
 			missed.add(currentCell());
 			index++;
 			bestDistance = Double.MAX_VALUE;

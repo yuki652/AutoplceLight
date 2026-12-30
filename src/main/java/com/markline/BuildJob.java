@@ -26,6 +26,9 @@ import net.minecraft.world.phys.Vec3;
 
 /** A running build. Moves and places like a normal player, so the server applies its usual rules. */
 final class BuildJob {
+	/** AUTO walks where the block can be reached on foot and flies otherwise. */
+	enum Mode { FLY, WALK, AUTO }
+
 	private static final double WALK_SPEED = 0.28;
 	private static final double LANDING_SPEED = 0.3;
 	private static final int BACK_OFF = 2;
@@ -49,6 +52,7 @@ final class BuildJob {
 	private final BlockItem item;
 	private final ArrayDeque<Pending> pending = new ArrayDeque<>();
 
+	private Mode mode = Mode.AUTO;
 	private double flySpeed;
 	private long flyUntil;
 	private boolean walking;
@@ -78,7 +82,8 @@ final class BuildJob {
 	}
 
 	/** @return true when the job is over */
-	boolean tick(Minecraft client, LocalPlayer player, int blocksPerSecond, double flySpeed) {
+	boolean tick(Minecraft client, LocalPlayer player, int blocksPerSecond, double flySpeed, Mode mode) {
+		this.mode = mode;
 		ticks++;
 		this.flySpeed = flySpeed;
 		budget = Math.min(budget + blocksPerSecond / 20.0, 1);
@@ -115,7 +120,8 @@ final class BuildJob {
 		// Lay blocks backwards: the block goes in front of the player, who retreats along the line.
 		boolean canPlace = inReach(player, pos) && !insidePlayer(player, pos)
 				&& (isBehind(player, pos) || stuckTicks > GIVE_UP_BACKWARDS_TICKS);
-		BlockPos spot = ticks < flyUntil ? null : standingSpot(player, pos);
+		boolean stayUp = canFly(player) && (mode == Mode.FLY || ticks < flyUntil);
+		BlockPos spot = stayUp ? null : standingSpot(player, pos);
 		walking = spot != null;
 
 		if (walking) {
@@ -131,6 +137,9 @@ final class BuildJob {
 			} else {
 				takeOff(player);
 			}
+		} else if (!canPlace && mode == Mode.WALK) {
+			skipUnreachable(player);
+			return false;
 		} else if (!canPlace) {
 			return walkTick(client, player);
 		}
@@ -165,7 +174,7 @@ final class BuildJob {
 		}
 
 		Chat.send("เสร็จแล้ว! วางบล็อก " + placed + " ก้อน"
-				+ (!missed.isEmpty() ? ", ข้ามเพราะวางไม่ได้ " + missed.size() + " ช่อง" : ""), Chat.GREEN);
+				+ (!missed.isEmpty() ? ", ข้ามเพราะวางไม่ได้ " + missed.size() + " ช่อง" + (mode == Mode.WALK ? " (เดินไม่ถึงให้ลอง /mark fly)" : "") : ""), Chat.GREEN);
 	}
 
 	/** Without flight the player walks, and any cell of any line that comes into reach is placed, nearest first. */
@@ -326,14 +335,36 @@ final class BuildJob {
 		return player.position().distanceTo(new Vec3(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5));
 	}
 
-	/** Clicks the top of the block below when there is one, otherwise the empty cell itself. */
+	/**
+	 * Clicks a neighbouring block when there is one, otherwise the empty cell itself.
+	 * Below and above come first so logs stand upright on a floor or under a ceiling, then the previous block of the line.
+	 */
 	private BlockHitResult hit(BlockPos pos) {
-		BlockPos below = new BlockPos(pos.getX(), pos.getY() - 1, pos.getZ());
-		BlockState ground = level.getBlockState(below);
-		boolean useGround = ground.isCollisionShapeFullBlock(level, below) && !ground.hasBlockEntity()
-				&& level.getBlockState(pos).isAir();
+		findForward(plan.indexOf(pos.getX(), pos.getZ()));
+		Direction along = forwardX > 0 ? Direction.EAST : forwardX < 0 ? Direction.WEST
+				: forwardZ > 0 ? Direction.SOUTH : forwardZ < 0 ? Direction.NORTH : Direction.UP;
 
-		return new BlockHitResult(new Vec3(pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5), Direction.UP, useGround ? below : pos, false);
+		// Each face points from the neighbour to the new block.
+		Direction[] faces = {Direction.UP, Direction.DOWN, along, along.getOpposite(),
+				Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST};
+
+		for (Direction face : faces) {
+			BlockPos neighbour = new BlockPos(pos.getX() - face.getStepX(), pos.getY() - face.getStepY(), pos.getZ() - face.getStepZ());
+			BlockState state = level.getBlockState(neighbour);
+
+			if (state.isCollisionShapeFullBlock(level, neighbour) && !state.hasBlockEntity()) {
+				return new BlockHitResult(facePoint(pos, face), face, neighbour, false);
+			}
+		}
+
+		// Nothing to attach to: place in the air, turned the same way as the blocks that will follow.
+		return new BlockHitResult(facePoint(pos, along), along, pos, false);
+	}
+
+	/** The point where the neighbour touches the new block; low on the sides, so slabs become bottom slabs. */
+	private static Vec3 facePoint(BlockPos pos, Direction face) {
+		double height = face.getStepY() == 0 ? 0.3 : 0.5 - face.getStepY() * 0.5;
+		return new Vec3(pos.getX() + 0.5 - face.getStepX() * 0.5, pos.getY() + height, pos.getZ() + 0.5 - face.getStepZ() * 0.5);
 	}
 
 	private boolean inReach(LocalPlayer player, BlockPos pos) {
@@ -411,7 +442,11 @@ final class BuildJob {
 		player.setXRot(player.getXRot() + Math.max(-TURN_SPEED, Math.min(TURN_SPEED, tilt)));
 	}
 
-	private static boolean canFly(LocalPlayer player) {
+	private boolean canFly(LocalPlayer player) {
+		return mode != Mode.WALK && hasWings(player);
+	}
+
+	static boolean hasWings(LocalPlayer player) {
 		return canSteer(player) || player.getItemBySlot(EquipmentSlot.CHEST).getItem() == Items.ELYTRA;
 	}
 
@@ -530,7 +565,10 @@ final class BuildJob {
 			return;
 		}
 
-		if (player.onGround() && !groundAhead(player, delta, flat)) {
+		if (!groundAhead(player, delta, flat)) {
+			// Stop dead at the edge instead of sliding over it.
+			player.setDeltaMovement(new Vec3(0, player.getDeltaMovement().y, 0));
+
 			// A hole, water or lava in the way.
 			if (canFly(player)) {
 				flyUntil = ticks + WALK_AGAIN_TICKS;
@@ -547,15 +585,25 @@ final class BuildJob {
 		}
 	}
 
+	/** Looks a little over one block ahead for a floor close below; deep holes, water and lava do not count. */
 	private boolean groundAhead(LocalPlayer player, Vec3 delta, double flat) {
 		Vec3 feet = player.position();
-		double ahead = Math.min(1, flat);
-		BlockPos next = new BlockPos((int) Math.floor(feet.x + delta.x / flat * ahead), (int) Math.floor(feet.y + 0.01),
-				(int) Math.floor(feet.z + delta.z / flat * ahead));
+		double dirX = delta.x / flat;
+		double dirZ = delta.z / flat;
 
-		for (int down = 0; down <= 3; down++) {
-			if (!isOpen(next, -down)) return true;
-			if (!isSafe(next, -down)) return false;
+		for (double ahead = 0.3; ahead <= 1.2; ahead += 0.3) {
+			if (!hasFloor(feet.x + dirX * ahead, feet.y, feet.z + dirZ * ahead)) return false;
+		}
+
+		return true;
+	}
+
+	private boolean hasFloor(double x, double feetY, double z) {
+		BlockPos at = new BlockPos((int) Math.floor(x), (int) Math.floor(feetY + 0.01), (int) Math.floor(z));
+
+		for (int down = 0; down <= 4; down++) {
+			if (!isOpen(at, -down)) return true;
+			if (!isSafe(at, -down)) return false;
 		}
 
 		return false;
@@ -634,6 +682,41 @@ final class BuildJob {
 		return player.isFallFlying() ? 0.6 : 1.8;
 	}
 
+	/** Walking only: leaves out cells that cannot be reached from any solid ground. */
+	private void skipUnreachable(LocalPlayer player) {
+		for (int n = 0; n < 64 && index < total(); n++) {
+			BlockPos pos = cell(currentCell());
+
+			if (level.getBlockState(pos).canBeReplaced()) {
+				findForward(currentCell());
+
+				if (standingSpot(player, pos) != null) return;
+
+				missed.add(currentCell());
+			}
+
+			index++;
+		}
+	}
+
+	/** Walking only: the way is blocked, so what lies further that way is out of reach too. Continue on this side. */
+	private void skipBeyond(LocalPlayer player, BlockPos blocked) {
+		Vec3 feet = player.position();
+		double dx = blocked.getX() + 0.5 - feet.x;
+		double dz = blocked.getZ() + 0.5 - feet.z;
+		boolean alongX = Math.abs(dx) > Math.abs(dz);
+
+		while (index < total()) {
+			BlockPos pos = cell(currentCell());
+			double offset = alongX ? (pos.getX() + 0.5 - feet.x) * Math.signum(dx) : (pos.getZ() + 0.5 - feet.z) * Math.signum(dz);
+
+			if (offset < (alongX ? Math.abs(dx) : Math.abs(dz)) - 0.5) return;
+
+			missed.add(currentCell());
+			index++;
+		}
+	}
+
 	private void skipWhenStuck(LocalPlayer player, BlockPos pos) {
 		double length = distance(player, pos);
 
@@ -648,6 +731,11 @@ final class BuildJob {
 		} else if (stuckTicks > STUCK_TICKS) {
 			missed.add(currentCell());
 			index++;
+
+			if (mode == Mode.WALK) {
+				skipBeyond(player, pos);
+			}
+
 			bestDistance = Double.MAX_VALUE;
 			stuckTicks = 0;
 		}
